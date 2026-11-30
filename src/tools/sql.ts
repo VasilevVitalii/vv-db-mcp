@@ -1,10 +1,7 @@
 import { z } from 'zod'
-import { defineTool, getEntry, clampTimeout, clampMaxRows, WRITE_ANNOTATIONS } from './define.js'
+import { defineTool, getEntry, WRITE_ANNOTATIONS } from './define.js'
 import { connSchema, paramSchema, resultSetSchema, warningsSchema } from './schemas.js'
 import { runSql, runTx } from '../exec/run.js'
-
-const timeoutMsSchema = z.number().int().min(1).optional()
-const maxRowsSchema = z.number().int().min(1).optional()
 
 /** 6.4 `execute_sql` — произвольный SQL (чтение, DML, DDL, вызов процедур). */
 export const executeSqlTool = defineTool({
@@ -19,9 +16,7 @@ export const executeSqlTool = defineTool({
   input: z.strictObject({
     connection: connSchema,
     sql: z.string().min(1),
-    params: z.array(paramSchema).max(1000).optional(),
-    timeoutMs: timeoutMsSchema,
-    maxRows: maxRowsSchema,
+    params: z.array(paramSchema).optional(),
   }),
   output: z.object({
     ok: z.literal(true),
@@ -33,14 +28,9 @@ export const executeSqlTool = defineTool({
   annotations: WRITE_ANNOTATIONS,
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
-    const t = clampTimeout(args.timeoutMs ?? entry.limits.timeoutMs, entry.limits)
-    const mr = clampMaxRows(args.maxRows ?? entry.limits.maxRows, entry.limits)
     const res = await runSql(entry.db, args.sql, args.params ?? [], {
       connection: entry.name,
       signal,
-      timeoutMs: t,
-      maxRows: mr,
-      limits: entry.limits,
     })
     return {
       ok: true as const,
@@ -59,21 +49,17 @@ export const executeTransactionTool = defineTool({
   description:
     'Выполняет последовательность операторов в одной транзакции (BEGIN → операторы → COMMIT, при ошибке — ROLLBACK). ' +
     'Атомарность «всё или ничего» гарантируется для DML без явного управления транзакцией в тексте SQL. ' +
-    'DDL в Oracle неявно коммитит (включая ранее несохранённые изменения); Firebird работает в READ COMMITTED; SET NOCOUNT ON в MSSQL скрывает rowsAffected. ' +
-    'timeoutMs — общий лимит на всю транзакцию (в отличие от execute_sql, где это таймаут молчания); неявные наборы результатов (implicitResults) обрезаются тем же maxRows.',
+    'DDL в Oracle неявно коммитит (включая ранее несохранённые изменения); Firebird работает в READ COMMITTED; SET NOCOUNT ON в MSSQL скрывает rowsAffected.',
   input: z.strictObject({
     connection: connSchema,
     statements: z
       .array(
         z.strictObject({
           sql: z.string().min(1),
-          params: z.array(paramSchema).max(1000).optional(),
+          params: z.array(paramSchema).optional(),
         }),
       )
-      .min(1)
-      .max(200),
-    timeoutMs: timeoutMsSchema,
-    maxRows: maxRowsSchema,
+      .min(1),
   }),
   output: z.object({
     ok: z.literal(true),
@@ -95,12 +81,10 @@ export const executeTransactionTool = defineTool({
   annotations: WRITE_ANNOTATIONS,
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
-    const t = clampTimeout(args.timeoutMs ?? entry.limits.timeoutMs, entry.limits)
-    const mr = clampMaxRows(args.maxRows ?? entry.limits.maxRows, entry.limits)
     const res = await runTx(
       entry.db,
       args.statements.map((s) => ({ sql: s.sql, params: s.params ?? [] })),
-      { connection: entry.name, signal, timeoutMs: t, maxRows: mr, limits: entry.limits },
+      { connection: entry.name, signal },
     )
     return {
       ok: true as const,

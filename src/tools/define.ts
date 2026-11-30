@@ -1,7 +1,6 @@
 import type { z } from 'zod'
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
 import type { Entry, ConnectionRegistry } from '../connections/registry.js'
-import type { ResolvedLimits } from '../config/schema.js'
 import type { Logger } from '../log.js'
 
 /** Контекст, доступный каждому обработчику инструмента (раздел 8.4 ТЗ). */
@@ -49,14 +48,4 @@ export function defineTool<In extends z.ZodType, Out extends z.ZodType>(def: Too
 /** Подключение по имени; бросает `unknown_connection` (registry.get). */
 export function getEntry(ctx: ToolCtx, connection: string): Entry {
   return ctx.registry.get(connection)
-}
-
-/** Ограничение timeoutMs потолком maxTimeoutMs. */
-export function clampTimeout(ms: number, limits: ResolvedLimits): number {
-  return Math.min(Math.max(1, ms), limits.maxTimeoutMs)
-}
-
-/** Ограничение maxRows потолком maxRowsCap. */
-export function clampMaxRows(n: number, limits: ResolvedLimits): number {
-  return Math.min(Math.max(1, n), limits.maxRowsCap)
 }

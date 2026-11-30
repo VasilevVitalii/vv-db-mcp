@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { DbConnection, TDbStreamEvent } from 'vv-db-connection'
 import type { ConnectionRegistry, Entry } from '../../../src/connections/registry.js'
-import type { ResolvedLimits } from '../../../src/config/schema.js'
 import type { ToolCtx } from '../../../src/tools/define.js'
 import { sampleRowsTool } from '../../../src/tools/meta.js'
 
@@ -12,15 +11,6 @@ const holders = vi.hoisted(() => ({ catalog: null as unknown }))
 vi.mock('../../../src/catalog/index.js', () => ({
   getCatalog: () => holders.catalog,
 }))
-
-const LIMITS: ResolvedLimits = {
-  timeoutMs: 60000,
-  maxTimeoutMs: 3600000,
-  maxRows: 1000,
-  maxRowsCap: 10000,
-  maxCellChars: 65536,
-  maxBinaryBytes: 4096,
-}
 
 function makeDb(rowCount: number, onSql?: (sql: string) => void): DbConnection {
   return {
@@ -34,7 +24,7 @@ function makeDb(rowCount: number, onSql?: (sql: string) => void): DbConnection {
 }
 
 function makeEntry(db: DbConnection): Entry {
-  return { name: 'c', kind: 'pg', db, title: 'T', user: 'u', limits: LIMITS }
+  return { name: 'c', kind: 'pg', db, title: 'T', user: 'u' }
 }
 
 function makeCtx(entry: Entry): ToolCtx {

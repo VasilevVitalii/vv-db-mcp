@@ -48,7 +48,7 @@ describe.skipIf(!connectAvailable())('интеграционные: катало
     // Для Oracle передаём фактическую схему (текущий пользователь в верхнем регистре),
     // чтобы прямые вызовы адаптера не смешивали одноимённые таблицы разных владельцев.
     const schema = () => (kind === 'ora' ? entry()!.user.toUpperCase() : DEFAULT_SCHEMA[kind])
-    const opts = () => ({ timeoutMs: 30000, connection: kind })
+    const opts = () => ({})
 
     describe.skipIf(!hasKind(kind))(kind, () => {
       it('list_schemas', async () => {
@@ -166,7 +166,7 @@ describe.skipIf(!connectAvailable())('интеграционные: катало
 
       it('buildSampleSql даёт выполнимый SELECT', async () => {
         await runSql(entry()!.db, `INSERT INTO ${PARENT}(id, name) VALUES (900, 'sample')`, [], {
-          timeoutMs: 30000, maxRows: 100, limits: entry()!.limits, connection: kind,
+          connection: kind,
         })
         // ora/fb хранят некавыченные имена в UPPERCASE; quoted-идентификаторы чувствительны к регистру
         const upper = kind === 'ora' || kind === 'fb'
@@ -179,7 +179,7 @@ describe.skipIf(!connectAvailable())('интеграционные: катало
         })
         expect(sql.length).toBeGreaterThan(0)
         const r = await runSql(entry()!.db, sql, [], {
-          timeoutMs: 30000, maxRows: 100, limits: entry()!.limits, connection: kind,
+          connection: kind,
         })
         expect(r.resultSets[0].rows.length).toBeGreaterThan(0)
       })

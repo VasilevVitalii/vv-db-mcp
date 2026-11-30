@@ -36,7 +36,7 @@ describe.skipIf(!connectAvailable())('интеграционные: execute_sql 
   for (const kind of KINDS) {
     const entry = () => h.entries[kind]
     const db = () => entry()!.db
-    const opts = () => ({ timeoutMs: 30000, maxRows: 100, limits: entry()!.limits, connection: kind })
+    const opts = () => ({ connection: kind })
 
     describe.skipIf(!hasKind(kind))(kind, () => {
       it('DML с rowsAffected', async () => {
@@ -65,7 +65,7 @@ describe.skipIf(!connectAvailable())('интеграционные: execute_sql 
         const t = `vvdbmcp_tmp_${kind}`
         await runSql(db(), `CREATE TABLE ${t} (x ${kind === 'ora' ? 'NUMBER(10)' : 'integer'})`, [], opts())
         // таблица видна в списке таблиц
-        const seen = await h.catalogs[kind].listTables(db(), { ...opts() })
+        const seen = await h.catalogs[kind].listTables(db(), {})
         expect(seen.some((x) => x.name.toLowerCase() === t)).toBe(true)
         await runSql(db(), `DROP TABLE ${t}`, [], opts())
       })

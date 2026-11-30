@@ -1,5 +1,4 @@
 {
-  "limits": { "maxRows": 500 },
   "connections": [
     {
       "name": "src",

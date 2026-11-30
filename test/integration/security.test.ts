@@ -26,10 +26,9 @@ describe.skipIf(!connectAvailable())('интеграционные: безопа
       password: 'secretpw',
     })
     try {
-      await expect(runSql(bad, 'SELECT 1', [], { timeoutMs: 5000, maxRows: 10, limits: { timeoutMs: 60000, maxTimeoutMs: 3600000, maxRows: 1000, maxRowsCap: 10000, maxCellChars: 65536, maxBinaryBytes: 4096 } }))
-        .rejects.toBeInstanceOf(ToolFailure)
+      await expect(runSql(bad, 'SELECT 1', [], {})).rejects.toBeInstanceOf(ToolFailure)
       // живое подключение при этом доступно
-      const ok = await runSql(pg()!.db, 'SELECT 1 AS n', [], { timeoutMs: 30000, maxRows: 10, limits: pg()!.limits, connection: 'pg' })
+      const ok = await runSql(pg()!.db, 'SELECT 1 AS n', [], { connection: 'pg' })
       expect(Number(ok.resultSets[0].rows[0].n)).toBe(1)
     } finally {
       await bad.close()
@@ -43,9 +42,7 @@ describe.skipIf(!connectAvailable())('интеграционные: безопа
     // ошибка запроса на живом подключении
     let thrown: unknown
     try {
-      await runSql(pg()!.db, 'SELECT * FROM vvdbmcp_definitely_missing', [], {
-        timeoutMs: 30000, maxRows: 10, limits: pg()!.limits, connection: 'pg',
-      })
+      await runSql(pg()!.db, 'SELECT * FROM vvdbmcp_definitely_missing', [], { connection: 'pg' })
     } catch (e) {
       thrown = e
     }
@@ -61,19 +58,19 @@ describe.skipIf(!connectAvailable())('интеграционные: безопа
     for (const p of passwords) expect(json).not.toContain(p)
   })
 
-  it.skipIf(!hasKind('pg'))('timeout на pg', async () => {
-    await expect(runSql(pg()!.db, 'SELECT pg_sleep(5)', [], {
-      timeoutMs: 1000, maxRows: 10, limits: pg()!.limits, connection: 'pg',
-    })).rejects.toSatisfy((e: unknown) => (e as ToolFailure).toolError.error.kind === 'timeout')
-  })
+  it.skipIf(!hasKind('pg'))('долгий запрос не обрывается таймаутом молчания', async () => {
+    // Сервер не накладывает таймаута молчания: pg_sleep(2) отрабатывает до конца и возвращает строку.
+    const r = await runSql(pg()!.db, 'SELECT pg_sleep(2) AS slept', [], { connection: 'pg' })
+    expect(r.resultSets[0].rows).toHaveLength(1)
+  }, 10000)
 
   it.skipIf(!hasKind('pg'))('aborted на pg', async () => {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 200)
     try {
-      await expect(runSql(pg()!.db, 'SELECT pg_sleep(5)', [], {
-        timeoutMs: 60000, maxRows: 10, limits: pg()!.limits, connection: 'pg', signal: controller.signal,
-      })).rejects.toSatisfy((e: unknown) => (e as ToolFailure).toolError.error.kind === 'aborted')
+      await expect(
+        runSql(pg()!.db, 'SELECT pg_sleep(5)', [], { connection: 'pg', signal: controller.signal }),
+      ).rejects.toSatisfy((e: unknown) => (e as ToolFailure).toolError.error.kind === 'aborted')
     } finally {
       clearTimeout(timer)
     }

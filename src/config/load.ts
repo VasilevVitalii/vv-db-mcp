@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises'
 import { DbConnection } from 'vv-db-connection'
 import type { TConnectionParam } from 'vv-db-connection'
-import { configSchema, resolveLimits, mergeLimits } from './schema.js'
-import type { TConfig, TConnection, ResolvedLimits } from './schema.js'
+import { configSchema } from './schema.js'
+import type { TConfig, TConnection } from './schema.js'
 
 export class ConfigError extends Error {
   constructor(public messages: string[]) {
@@ -15,7 +15,6 @@ export interface LoadedConnection {
   name: string
   kind: TConnection['kind']
   description?: string
-  limits: ResolvedLimits
   secrets: string[]
   db: DbConnection
   title: string
@@ -179,25 +178,10 @@ export async function loadConfig(
     }
   })
 
-  const globalLimits = resolveLimits(config.limits)
-
-  // Инварианты лимитов: инверсия (timeoutMs > maxTimeoutMs, maxRows > maxRowsCap)
-  // молча клампилась бы вниз в рантайме — ловим на загрузке.
-  const limitsErrors: string[] = []
-  const checkLimits = (scope: string, l: ResolvedLimits): void => {
-    if (l.timeoutMs > l.maxTimeoutMs) {
-      limitsErrors.push(`${scope}: timeoutMs (${l.timeoutMs}) > maxTimeoutMs (${l.maxTimeoutMs})`)
-    }
-    if (l.maxRows > l.maxRowsCap) {
-      limitsErrors.push(`${scope}: maxRows (${l.maxRows}) > maxRowsCap (${l.maxRowsCap})`)
-    }
-  }
-  checkLimits('limits', globalLimits)
-
   // создание DbConnection (без ввода-вывода); TypeError -> ошибка конфига
   const built: Array<{ c: TConnection; i: number; db: DbConnection }> = []
   config.connections.forEach((c, i) => {
-    const { name, description, limits, ...param } = c
+    const { name, description, ...param } = c
     try {
       const db = new DbConnection(param as TConnectionParam)
       built.push({ c, i, db })
@@ -213,21 +197,16 @@ export async function loadConfig(
   if (errors.length > 0) throw new ConfigError(errors)
 
   const connections: LoadedConnection[] = built.map(({ c, i, db }) => {
-    const limits = mergeLimits(globalLimits, c.limits)
-    checkLimits(`connections[${i}].limits`, limits)
     return {
       name: c.name,
       kind: c.kind,
       description: c.description,
-      limits,
       secrets: [...(ctx.connSecrets.get(i) ?? [])],
       db,
       title: db.title(),
       user: db.user(),
     }
   })
-
-  if (limitsErrors.length > 0) throw new ConfigError(limitsErrors)
 
   return { config, connections, maskSecrets: [...ctx.maskSecrets] }
 }

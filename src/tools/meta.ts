@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { TDbKind } from 'vv-db-connection'
-import { defineTool, getEntry, clampTimeout, READ_ANNOTATIONS } from './define.js'
+import { defineTool, getEntry, READ_ANNOTATIONS } from './define.js'
 import { connSchema, schemaParamSchema, filterParamSchema, limitSchema, warningsSchema, columnSchema } from './schemas.js'
 import { getCatalog } from '../catalog/index.js'
 import type { CatalogAdapter, TableRef } from '../catalog/types.js'
@@ -124,7 +124,7 @@ async function resolveTableRef(
   includeViews: boolean,
   signal: AbortSignal,
 ): Promise<{ schema: string | null; name: string }> {
-  const o = { signal, timeoutMs: entry.limits.timeoutMs, schema }
+  const o = { signal, schema }
   const tables = await cat.listTables(entry.db, o)
   const refs = includeViews ? tables.concat(await cat.listViews(entry.db, o)) : tables
   return resolveName(refs, table, schema)
@@ -141,12 +141,7 @@ function filterSortLimit<T extends { schema: string | null; name: string }>(
   return applyLimit(filtered, limit)
 }
 
-const catalogOpts = (entry: Entry, signal: AbortSignal) => ({ signal, timeoutMs: entry.limits.timeoutMs })
-
-/** Потолок листинга: серверный maxRowsCap капает клиентский limit. */
-function capLimit(entry: Entry, limit: number): number {
-  return Math.min(limit, entry.limits.maxRowsCap)
-}
+const catalogOpts = (signal: AbortSignal) => ({ signal })
 
 // --- 6.6 list_schemas ---
 
@@ -166,7 +161,7 @@ export const listSchemasTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     const cat = getCatalog(entry.kind)
-    const schemas = await cat.listSchemas(entry.db, catalogOpts(entry, signal))
+    const schemas = await cat.listSchemas(entry.db, catalogOpts(signal))
     const warnings = entry.kind === 'fb' ? ['Firebird не имеет схем'] : undefined
     return { ok: true as const, schemas, ...(warnings !== undefined ? { warnings } : {}) }
   },
@@ -201,10 +196,10 @@ function listRelationTool(opts: { name: 'list_tables' | 'list_views'; field: 'ta
       assertSchemaAllowed(entry.kind, args.schema)
       const cat = getCatalog(entry.kind)
       const refs: TableRef[] = await cat[opts.fn](entry.db, {
-        ...catalogOpts(entry, signal),
+        ...catalogOpts(signal),
         schema: args.schema,
       })
-      const { items, truncated } = filterSortLimit(refs, args.nameContains, capLimit(entry, args.limit))
+      const { items, truncated } = filterSortLimit(refs, args.nameContains, args.limit)
       return { ok: true as const, truncated, [opts.field]: items }
     },
   })
@@ -242,7 +237,7 @@ export const describeTableTool = defineTool({
     const cat = getCatalog(entry.kind)
     const resolved = await resolveTableRef(entry, cat, args.table, args.schema, true, signal)
     const desc = await cat.describeTable(entry.db, {
-      ...catalogOpts(entry, signal),
+      ...catalogOpts(signal),
       schema: resolved.schema,
       table: resolved.name,
     })
@@ -282,11 +277,11 @@ export const listForeignKeysTool = defineTool({
       schema = r.schema ?? undefined
     }
     const fks = await cat.listForeignKeys(entry.db, {
-      ...catalogOpts(entry, signal),
+      ...catalogOpts(signal),
       schema,
       table,
     })
-    const { items, truncated } = applyLimit(sortByName(fks), capLimit(entry, args.limit))
+    const { items, truncated } = applyLimit(sortByName(fks), args.limit)
     return { ok: true as const, truncated, foreignKeys: items }
   },
 })
@@ -317,7 +312,7 @@ export const listIndexesTool = defineTool({
     const cat = getCatalog(entry.kind)
     const resolved = await resolveTableRef(entry, cat, args.table, args.schema, true, signal)
     const indexes = await cat.listIndexes(entry.db, {
-      ...catalogOpts(entry, signal),
+      ...catalogOpts(signal),
       schema: resolved.schema,
       table: resolved.name,
     })
@@ -352,7 +347,7 @@ export const listConstraintsTool = defineTool({
     const cat = getCatalog(entry.kind)
     const resolved = await resolveTableRef(entry, cat, args.table, args.schema, true, signal)
     const constraints = await cat.listConstraints(entry.db, {
-      ...catalogOpts(entry, signal),
+      ...catalogOpts(signal),
       schema: resolved.schema,
       table: resolved.name,
       type: args.type,
@@ -386,11 +381,11 @@ export const listRoutinesTool = defineTool({
     assertSchemaAllowed(entry.kind, args.schema)
     const cat = getCatalog(entry.kind)
     const routines = await cat.listRoutines(entry.db, {
-      ...catalogOpts(entry, signal),
+      ...catalogOpts(signal),
       schema: args.schema,
       kind: args.kind,
     })
-    const { items, truncated } = filterSortLimit(routines, args.nameContains, capLimit(entry, args.limit))
+    const { items, truncated } = filterSortLimit(routines, args.nameContains, args.limit)
     return { ok: true as const, truncated, routines: items }
   },
 })
@@ -428,11 +423,11 @@ export const listTriggersTool = defineTool({
       schema = r.schema ?? undefined
     }
     const triggers = await cat.listTriggers(entry.db, {
-      ...catalogOpts(entry, signal),
+      ...catalogOpts(signal),
       schema,
       table,
     })
-    const { items, truncated } = applyLimit(sortByName(triggers), capLimit(entry, args.limit))
+    const { items, truncated } = applyLimit(sortByName(triggers), args.limit)
     return { ok: true as const, truncated, triggers: items }
   },
 })
@@ -461,10 +456,10 @@ export const listSequencesTool = defineTool({
     assertSchemaAllowed(entry.kind, args.schema)
     const cat = getCatalog(entry.kind)
     const sequences = await cat.listSequences(entry.db, {
-      ...catalogOpts(entry, signal),
+      ...catalogOpts(signal),
       schema: args.schema,
     })
-    const { items, truncated } = filterSortLimit(sequences, args.nameContains, capLimit(entry, args.limit))
+    const { items, truncated } = filterSortLimit(sequences, args.nameContains, args.limit)
     return { ok: true as const, truncated, sequences: items }
   },
 })
@@ -497,7 +492,7 @@ export const getDefinitionTool = defineTool({
     // Имя НЕ разрешается через resolveName: перегрузки функций и одноимённые
     // триггеры разных таблиц — легитимный случай, адаптер вернёт все совпадения.
     const defs = await cat.getDefinitions(entry.db, {
-      ...catalogOpts(entry, signal),
+      ...catalogOpts(signal),
       schema: args.schema,
       name: args.name,
       objectType: args.objectType,
@@ -527,7 +522,6 @@ export const sampleRowsTool = defineTool({
     schema: schemaParamSchema.optional(),
     columns: z.array(z.string().min(1)).min(1).optional(),
     limit: sampleLimitSchema,
-    timeoutMs: z.number().int().min(1).optional(),
   }),
   output: z.object({
     ok: z.literal(true),
@@ -552,7 +546,7 @@ export const sampleRowsTool = defineTool({
     const columns: string[] = []
     if (args.columns !== undefined) {
       const desc = await cat.describeTable(entry.db, {
-        ...catalogOpts(entry, signal),
+        ...catalogOpts(signal),
         schema: resolved.schema,
         table: resolved.name,
       })
@@ -568,7 +562,7 @@ export const sampleRowsTool = defineTool({
         columns.push(real)
       }
     }
-    const cap = capLimit(entry, limit) // min(limit, server maxRowsCap) — как в прочих листингах
+    const cap = limit
     // cap + 1: лишняя строка нужна только для вычисления truncated и отбрасывается из результата.
     const sql = cat.buildSampleSql({
       schema: resolved.schema,
@@ -576,13 +570,9 @@ export const sampleRowsTool = defineTool({
       columns,
       limit: cap + 1,
     })
-    const t = clampTimeout(args.timeoutMs ?? entry.limits.timeoutMs, entry.limits)
     const res = await runSql(entry.db, sql, [], {
       connection: entry.name,
       signal,
-      timeoutMs: t,
-      maxRows: cap + 1,
-      limits: entry.limits,
     })
     const set = res.resultSets[0]
     const rows = set?.rows ?? []

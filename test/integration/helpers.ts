@@ -181,7 +181,7 @@ const DROP: Record<TDbKind, string[]> = {
   ],
 }
 
-const opts = (entry: Entry) => ({ timeoutMs: 30000, maxRows: 100, limits: entry.limits, connection: entry.name })
+const opts = (entry: Entry) => ({ connection: entry.name })
 
 export async function createFixture(entry: Entry): Promise<void> {
   for (const sql of CREATE[entry.kind]) {

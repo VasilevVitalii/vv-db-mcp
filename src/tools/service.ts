@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { defineTool, getEntry, clampTimeout, READ_ANNOTATIONS } from './define.js'
+import { defineTool, getEntry, READ_ANNOTATIONS } from './define.js'
 import { connSchema } from './schemas.js'
 import { throwDbError } from '../errors/map.js'
 
@@ -56,9 +56,8 @@ export const pingTool = defineTool({
   annotations: READ_ANNOTATIONS,
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
-    const t = clampTimeout(args.timeoutMs, entry.limits)
     const start = Date.now()
-    const r = await entry.db.ping({ signal, firstDataTimeoutMs: t, idleTimeoutMs: t })
+    const r = await entry.db.ping({ signal, firstDataTimeoutMs: args.timeoutMs, idleTimeoutMs: args.timeoutMs })
     if (!r.ok) throwDbError(r.error, { connection: entry.name })
     return { ok: true as const, connection: entry.name, elapsedMs: Date.now() - start }
   },
@@ -83,8 +82,10 @@ export const versionTool = defineTool({
   annotations: READ_ANNOTATIONS,
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
-    const t = clampTimeout(args.timeoutMs ?? entry.limits.timeoutMs, entry.limits)
-    const r = await entry.db.version({ signal, firstDataTimeoutMs: t, idleTimeoutMs: t })
+    const r = await entry.db.version({
+      signal,
+      ...(args.timeoutMs !== undefined ? { firstDataTimeoutMs: args.timeoutMs, idleTimeoutMs: args.timeoutMs } : {}),
+    })
     if (!r.ok) throwDbError(r.error, { connection: entry.name })
     return { ok: true as const, connection: entry.name, version: r.result }
   },

@@ -1,16 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import type { DbConnection, TDbError, TDbRes, TDbStreamEvent, TDbTxCb, TDbTxExec } from 'vv-db-connection'
 import { runSql, runTx } from '../../../src/exec/run.js'
-import type { ResolvedLimits } from '../../../src/config/schema.js'
-
-const LIMITS: ResolvedLimits = {
-  timeoutMs: 60000,
-  maxTimeoutMs: 3600000,
-  maxRows: 1000,
-  maxRowsCap: 10000,
-  maxCellChars: 65536,
-  maxBinaryBytes: 4096,
-}
 
 async function catchError(p: Promise<unknown>): Promise<{ toolError: { error: Record<string, unknown> } }> {
   try {
@@ -43,11 +33,11 @@ describe('runSql', () => {
       },
       { kind: 'finish' },
     ])
-    const r = await runSql(db, 'CALL p(:id)', [], { timeoutMs: 5000, maxRows: 1000, limits: LIMITS })
+    const r = await runSql(db, 'CALL p(:id)', [], {})
     expect(r.outParams).toEqual({
       id: '42',
       at: '2026-11-07T00:00:00.000Z',
-      raw: { $base64: 'AQID', bytes: 3, truncated: false },
+      raw: { $base64: 'AQID', bytes: 3 },
       nan: 'NaN',
     })
   })
@@ -57,60 +47,29 @@ describe('runSql', () => {
       { kind: 'outParams', params: { total: 9007199254740993n } },
       { kind: 'finish' },
     ])
-    const r = await runSql(db, 'CALL p(:out)', [], { timeoutMs: 5000, maxRows: 1000, limits: LIMITS })
+    const r = await runSql(db, 'CALL p(:out)', [], {})
     expect(() => JSON.stringify(r)).not.toThrow()
     expect(r.outParams?.total).toBe('9007199254740993')
   })
 
-  it('maxRows-обрыв без writes-хвоста → truncated + warning, не бросает', async () => {
+  it('все строки возвращаются без обрезки, truncated всегда false', async () => {
     const db = fakeDb([
       { kind: 'schema', schema: [{ name: 'n', kind: 'int' }] },
       ...Array.from({ length: 6 }, (_, i) => ({ kind: 'row', row: { n: i } }) as TDbStreamEvent),
-      { kind: 'finish', error: { kind: 'aborted', message: 'aborted by maxRows' } },
+      { kind: 'finish' },
     ])
-    const r = await runSql(db, 'SELECT n FROM t', [], { timeoutMs: 5000, maxRows: 5, limits: LIMITS })
-    expect(r.resultSets[0].truncated).toBe(true)
-    expect(r.resultSets[0].rows).toHaveLength(5)
-    expect(r.warnings?.some((w) => w.includes('обрезан'))).toBe(true)
+    const r = await runSql(db, 'SELECT n FROM t', [], {})
+    expect(r.resultSets[0].truncated).toBe(false)
+    expect(r.resultSets[0].rows).toHaveLength(6)
+    expect(r.resultSets[0].rowCount).toBe(6)
   })
 
-  it('maxRows-обрыв одиночного оператора не упоминает последующие операторы', async () => {
+  it('клиентская отмена → ошибка aborted, а не успех', async () => {
     const db = fakeDb([
       { kind: 'schema', schema: [{ name: 'n', kind: 'int' }] },
-      ...Array.from({ length: 6 }, (_, i) => ({ kind: 'row', row: { n: i } }) as TDbStreamEvent),
-      { kind: 'finish', error: { kind: 'aborted', message: 'aborted by maxRows' } },
-    ])
-    const r = await runSql(db, 'SELECT n FROM t', [], { timeoutMs: 5000, maxRows: 5, limits: LIMITS })
-    expect(r.resultSets[0].truncated).toBe(true)
-    expect(r.warnings?.some((w) => w.includes('последующие операторы'))).toBe(false)
-    expect(r.warnings?.some((w) => w.includes('результат обрезан по maxRows'))).toBe(true)
-  })
-
-  it('maxRows-обрыв с writes-хвостом → ошибка outcomeUnknown', async () => {
-    const db = fakeDb([
-      { kind: 'schema', schema: [{ name: 'n', kind: 'int' }] },
-      ...Array.from({ length: 6 }, (_, i) => ({ kind: 'row', row: { n: i } }) as TDbStreamEvent),
-      { kind: 'finish', error: { kind: 'aborted', message: 'aborted by maxRows' } },
-    ])
-    await expect(
-      runSql(db, 'SELECT n FROM t; INSERT INTO x VALUES (1)', [], { timeoutMs: 5000, maxRows: 5, limits: LIMITS }),
-    ).rejects.toMatchObject({ toolError: { error: { outcomeUnknown: true } } })
-  })
-
-  it('клиентская отмена после maxRows-обрыва → ошибка aborted, а не успех', async () => {
-    const db = fakeDb([
-      { kind: 'schema', schema: [{ name: 'n', kind: 'int' }] },
-      ...Array.from({ length: 6 }, (_, i) => ({ kind: 'row', row: { n: i } }) as TDbStreamEvent),
       { kind: 'finish', error: { kind: 'aborted', message: 'aborted' } },
     ])
-    const err = await catchError(
-      runSql(db, 'SELECT n FROM t', [], {
-        signal: AbortSignal.abort(),
-        timeoutMs: 5000,
-        maxRows: 5,
-        limits: LIMITS,
-      }),
-    )
+    const err = await catchError(runSql(db, 'SELECT n FROM t', [], { signal: AbortSignal.abort() }))
     expect(err.toolError.error.kind).toBe('aborted')
     expect(err.toolError.error.outcomeUnknown).toBeUndefined()
   })
@@ -155,22 +114,22 @@ function fakeTxDbExecThrows(failIndex: number, error: TDbError): DbConnection {
 }
 
 describe('runTx', () => {
-  it('обрезает implicitResults по maxRows и ставит truncated (регрессия)', async () => {
+  it('implicitResults возвращаются целиком, truncated false', async () => {
     const six = Array.from({ length: 6 }, (_, i) => ({ n: i }))
     const db = fakeTxDb([{ schema: [{ name: 'n', kind: 'int' }], rows: six }])
-    const r = await runTx(db, [{ sql: 'CALL p()', params: [] }], { timeoutMs: 5000, maxRows: 5, limits: LIMITS })
+    const r = await runTx(db, [{ sql: 'CALL p()', params: [] }], {})
     expect(r.committed).toBe(true)
     expect(r.statements).toHaveLength(1)
     const ir = r.statements[0].implicitResults!
     expect(ir).toHaveLength(1)
-    expect(ir[0].truncated).toBe(true)
-    expect(ir[0].rows).toHaveLength(5)
-    expect(ir[0].rowCount).toBe(5)
+    expect(ir[0].truncated).toBe(false)
+    expect(ir[0].rows).toHaveLength(6)
+    expect(ir[0].rowCount).toBe(6)
   })
 
   it('tx NJS-040 (bind) не считается потерей связи → outcomeUnknown отсутствует', async () => {
     const db = fakeTxDbError({ kind: 'tx', code: 'NJS-040', message: 'bind error' })
-    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], { timeoutMs: 5000, maxRows: 5, limits: LIMITS }))
+    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], {}))
     expect(err.toolError.error.kind).toBe('tx')
     expect(err.toolError.error.code).toBe('NJS-040')
     expect(err.toolError.error.outcomeUnknown).toBeUndefined()
@@ -178,13 +137,13 @@ describe('runTx', () => {
 
   it('tx NJS-500 (сетевой) — потеря связи → outcomeUnknown true', async () => {
     const db = fakeTxDbError({ kind: 'tx', code: 'NJS-500', message: 'connection lost' })
-    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], { timeoutMs: 5000, maxRows: 5, limits: LIMITS }))
+    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], {}))
     expect(err.toolError.error.outcomeUnknown).toBe(true)
   })
 
   it('ошибка query до первого exec не содержит statementIndex', async () => {
     const db = fakeTxDbError({ kind: 'query', message: 'bad start' })
-    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], { timeoutMs: 5000, maxRows: 5, limits: LIMITS }))
+    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], {}))
     expect(err.toolError.error.kind).toBe('query')
     expect(err.toolError.error.statementIndex).toBeUndefined()
   })
@@ -198,7 +157,7 @@ describe('runTx', () => {
           { sql: 'SELECT 1', params: [] },
           { sql: 'SELECT bad', params: [] },
         ],
-        { timeoutMs: 5000, maxRows: 5, limits: LIMITS },
+        {},
       ),
     )
     expect(err.toolError.error.kind).toBe('query')
@@ -207,13 +166,13 @@ describe('runTx', () => {
 
   it('COMMIT_TIMEOUT → outcomeUnknown true', async () => {
     const db = fakeTxDbError({ kind: 'tx', code: 'COMMIT_TIMEOUT', message: 'commit timeout' })
-    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], { timeoutMs: 5000, maxRows: 5, limits: LIMITS }))
+    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], {}))
     expect(err.toolError.error.outcomeUnknown).toBe(true)
   })
 
   it('aborted → outcomeUnknown true', async () => {
     const db = fakeTxDbError({ kind: 'aborted', message: 'aborted' })
-    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], { timeoutMs: 5000, maxRows: 5, limits: LIMITS }))
+    const err = await catchError(runTx(db, [{ sql: 'SELECT 1', params: [] }], {}))
     expect(err.toolError.error.outcomeUnknown).toBe(true)
   })
 })

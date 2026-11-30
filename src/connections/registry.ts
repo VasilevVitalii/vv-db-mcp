@@ -1,5 +1,4 @@
 import type { DbConnection, TDbKind } from 'vv-db-connection'
-import type { ResolvedLimits } from '../config/schema.js'
 import type { LoadedConnection } from '../config/load.js'
 import { ServerError } from '../errors/map.js'
 
@@ -10,7 +9,6 @@ export interface Entry {
   title: string
   user: string
   description?: string
-  limits: ResolvedLimits
 }
 
 export class ConnectionRegistry {
@@ -26,7 +24,6 @@ export class ConnectionRegistry {
       title: c.title,
       user: c.user,
       description: c.description,
-      limits: c.limits,
     }))
     this.secrets = maskSecrets
   }

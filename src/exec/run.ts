@@ -1,18 +1,14 @@
 import type { DbConnection, TDbError, TDbParam, TDbRes } from 'vv-db-connection'
-import type { ResolvedLimits } from '../config/schema.js'
 import type { Column, Param, ResultSet } from '../tools/schemas.js'
 import { throwDbError, ServerError } from '../errors/map.js'
 import { toDbParams } from './params.js'
-import { SerializeState, serializeRow } from './serialize.js'
+import { serializeRow } from './serialize.js'
 import { linkSignals } from './abort.js'
-import { firstStatementIsWrite, tailHasWrite, splitStatements } from './classify.js'
+import { firstStatementIsWrite, tailHasWrite } from './classify.js'
 
 export interface RunSqlOpts {
   connection?: string
   signal?: AbortSignal
-  timeoutMs: number
-  maxRows: number
-  limits: ResolvedLimits
 }
 
 export interface SqlResult {
@@ -25,9 +21,6 @@ export interface SqlResult {
 export interface RunTxOpts {
   connection?: string
   signal?: AbortSignal
-  timeoutMs: number
-  maxRows: number
-  limits: ResolvedLimits
 }
 
 export interface TxStatement {
@@ -58,10 +51,6 @@ function toColumn(c: { name: string; kind: string; len?: number; scale?: number;
   if (c.precision !== undefined) col.precision = c.precision
   if (c.scale !== undefined) col.scale = c.scale
   return col
-}
-
-function serializeOpts(limits: ResolvedLimits) {
-  return { maxCellChars: limits.maxCellChars, maxBinaryBytes: limits.maxBinaryBytes }
 }
 
 /** Признаки потери соединения по драйверному коду (раздел 7.3 ТЗ). */
@@ -95,18 +84,19 @@ export async function runSql(
   const dbParams = toDbParams(params)
   const controller = new AbortController()
   const unlink = opts.signal ? linkSignals(opts.signal, controller) : undefined
-  const st = new SerializeState()
-  const warnings: string[] = []
 
   const sets: ResultSet[] = []
   let cur: ResultSet | null = null
   let outParams: Record<string, unknown> | undefined
   let finishError: TDbError | undefined
-  let abortedByMaxRows = false
 
   const newSet = (): ResultSet => ({ columns: [], rows: [], rowCount: 0, truncated: false })
 
   try {
+    // Таймауты молчания намеренно не задаются (firstDataTimeoutMs/idleTimeoutMs = 0 —
+    // «без дедлайна»): запрос выполняется до завершения, ограничения по времени/правам
+    // накладываются на стороне СУБД (statement_timeout и т.п.). Отмена — только по сигналу
+    // клиента (AbortSignal из MCP-протокола).
     await db.execStream(
       sql,
       dbParams,
@@ -121,13 +111,7 @@ export async function runSql(
               cur = newSet()
               sets.push(cur)
             }
-            if (cur.rows.length < opts.maxRows) {
-              cur.rows.push(serializeRow(ev.row, serializeOpts(opts.limits), st))
-            } else {
-              cur.truncated = true
-              abortedByMaxRows = true
-              controller.abort()
-            }
+            cur.rows.push(serializeRow(ev.row))
             break
           case 'rowsAffected':
             if (!cur) {
@@ -137,14 +121,14 @@ export async function runSql(
             cur.rowsAffected = ev.count
             break
           case 'outParams':
-            outParams = serializeRow(ev.params, serializeOpts(opts.limits), st)
+            outParams = serializeRow(ev.params)
             break
           case 'finish':
             if (ev.error) finishError = ev.error
             break
         }
       },
-      { signal: controller.signal, firstDataTimeoutMs: opts.timeoutMs, idleTimeoutMs: opts.timeoutMs },
+      { signal: controller.signal, firstDataTimeoutMs: 0, idleTimeoutMs: 0 },
     )
   } finally {
     unlink?.()
@@ -152,60 +136,26 @@ export async function runSql(
 
   for (const s of sets) s.rowCount = s.rows.length
 
-  if (st.truncatedCells > 0) {
-    warnings.push(`${st.truncatedCells} ячеек обрезано до ${opts.limits.maxCellChars} символов`)
-  }
-  if (st.truncatedBinary > 0) {
-    warnings.push(`${st.truncatedBinary} бинарных значений обрезано до ${opts.limits.maxBinaryBytes} байт`)
-  }
-
   if (finishError) {
-    // maxRows-обрыв с writes-хвостом — результат неоднозначен (раздел 7.3).
-    // Проверка !opts.signal?.aborted отличает наш abort (maxRows) от отмены
-    // клиентом: клиентская отмена должна уйти как ошибка, а не как «успех».
-    if (abortedByMaxRows && finishError.kind === 'aborted' && !opts.signal?.aborted) {
-      if (tailHasWrite(sql)) {
-        throwDbError(
-          {
-            kind: 'aborted',
-            code: finishError.code,
-            message: 'результат обрезан по maxRows; последующие операторы DML/DDL могли не выполниться',
-          },
-          { connection: opts.connection, outcomeUnknown: true },
-        )
-      }
-    } else {
-      const outcomeUnknown =
-        (finishError.kind === 'timeout' || finishError.kind === 'aborted') &&
-        (firstStatementIsWrite(sql) || tailHasWrite(sql))
-      throwDbError(finishError, { connection: opts.connection, outcomeUnknown: outcomeUnknown || undefined })
-    }
-  }
-
-  if (abortedByMaxRows) {
-    const stmts = splitStatements(sql).map((s) => s.trim()).filter((s) => s.length > 0)
-    warnings.push(
-      stmts.length > 1
-        ? 'результат обрезан по maxRows; последующие операторы батча могли не выполниться'
-        : 'результат обрезан по maxRows',
-    )
+    const outcomeUnknown =
+      (finishError.kind === 'timeout' || finishError.kind === 'aborted') &&
+      (firstStatementIsWrite(sql) || tailHasWrite(sql))
+    throwDbError(finishError, { connection: opts.connection, outcomeUnknown: outcomeUnknown || undefined })
   }
 
   return {
     resultSets: sets,
     outParams,
-    warnings: warnings.length > 0 ? warnings : undefined,
     elapsedMs: Date.now() - start,
   }
 }
 
-function toResultSet(res: TDbRes, limits: ResolvedLimits, st: SerializeState, maxRows?: number): ResultSet {
-  const rows = maxRows !== undefined ? res.rows.slice(0, maxRows) : res.rows
+function toResultSet(res: TDbRes): ResultSet {
   const set: ResultSet = {
     columns: res.schema.map(toColumn),
-    rows: rows.map((r) => serializeRow(r, serializeOpts(limits), st)),
+    rows: res.rows.map((r) => serializeRow(r)),
     rowCount: 0,
-    truncated: maxRows !== undefined && res.rows.length > maxRows,
+    truncated: false,
   }
   set.rowCount = set.rows.length
   if (res.rowsAffected !== undefined) set.rowsAffected = res.rowsAffected
@@ -218,8 +168,6 @@ export async function runTx(
   opts: RunTxOpts,
 ): Promise<TxResult> {
   const start = Date.now()
-  const st = new SerializeState()
-  const warnings: string[] = []
   let currentIndex = -1
 
   // Параметры преобразуем до открытия транзакции: ошибка валидации (дата, base64,
@@ -244,29 +192,28 @@ export async function runTx(
       for (let i = 0; i < prepared.length; i++) {
         currentIndex = i
         const stmt = prepared[i]
-        // При отмене (timeout/клиент) exec() бросает структурированный abortError.
+        // При отмене (клиент) exec() бросает структурированный abortError.
         // computeTxOutcome помечает исход неоднозначным только в реально неоднозначных
-        // случаях (aborted, COMMIT_TIMEOUT, потеря связи при commit); обычный timeout до
-        // COMMIT означает гарантированный ROLLBACK и остаётся определённым. Бросать здесь
+        // случаях (aborted, COMMIT_TIMEOUT, потеря связи при commit). Бросать здесь
         // bare Error нельзя — драйвер пометил бы его kind 'tx' и отмена потеряла бы признак.
         const r = await exec(stmt.sql, stmt.params)
-        const rows = r.rows.slice(0, opts.maxRows).map((row) => serializeRow(row, serializeOpts(opts.limits), st))
+        const rows = r.rows.map((row) => serializeRow(row))
         const item: TxStatementResult = {
           index: i,
           rows,
           rowCount: rows.length,
-          truncated: r.rows.length > opts.maxRows,
+          truncated: false,
         }
         if (r.rowsAffected !== undefined) item.rowsAffected = r.rowsAffected
-        if (r.outParams !== undefined) item.outParams = serializeRow(r.outParams, serializeOpts(opts.limits), st)
+        if (r.outParams !== undefined) item.outParams = serializeRow(r.outParams)
         if (r.implicitResults && r.implicitResults.length > 0) {
-          item.implicitResults = r.implicitResults.map((res) => toResultSet(res, opts.limits, st, opts.maxRows))
+          item.implicitResults = r.implicitResults.map((res) => toResultSet(res))
         }
         out.push(item)
       }
       return { committed: true as const, statements: out }
     },
-    { timeoutMs: opts.timeoutMs, signal: opts.signal },
+    { signal: opts.signal },
   )
 
   if (!result.ok) {
@@ -279,18 +226,10 @@ export async function runTx(
     })
   }
 
-  if (st.truncatedCells > 0) {
-    warnings.push(`${st.truncatedCells} ячеек обрезано до ${opts.limits.maxCellChars} символов`)
-  }
-  if (st.truncatedBinary > 0) {
-    warnings.push(`${st.truncatedBinary} бинарных значений обрезано до ${opts.limits.maxBinaryBytes} байт`)
-  }
-
   const { committed, statements: resultStatements } = result.result
   return {
     committed,
     statements: resultStatements,
-    warnings: warnings.length > 0 ? warnings : undefined,
     elapsedMs: Date.now() - start,
   }
 }

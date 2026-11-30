@@ -11,8 +11,6 @@ export async function queryRows(
 ): Promise<Record<string, unknown>[]> {
   const r = await db.exec(sql, params, {
     signal: o.signal,
-    firstDataTimeoutMs: o.timeoutMs,
-    idleTimeoutMs: o.timeoutMs,
   })
   if (!r.ok) throwDbError(r.error, {})
   return r.result[0]?.rows ?? []

@@ -1,9 +1,8 @@
 import type { DbConnection } from 'vv-db-connection'
 
-/** Общие опции вызова каталога (таймаут молчания + сигнал отмены). */
+/** Общие опции вызова каталога (сигнал отмены). */
 export interface Opts {
   signal?: AbortSignal
-  timeoutMs: number
 }
 
 export interface TableRef {

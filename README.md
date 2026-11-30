@@ -21,8 +21,8 @@ vv-db-mcp --config ./connections.json --secrets ./.secret
 
 ## Конфигурация подключений
 
-Файл конфига — JSON со списком `connections` (минимум одно) и необязательным блоком
-`limits`. Пример — [`connections.example.json`](./connections.example.json).
+Файл конфига — JSON со списком `connections` (минимум одно).
+Пример — [`connections.example.json`](./connections.example.json).
 
 ### Общие поля подключения
 
@@ -31,7 +31,6 @@ vv-db-mcp --config ./connections.json --secrets ./.secret
 | `name`        | string, `^[A-Za-z][A-Za-z0-9_-]{0,63}$`  | да    | Имя, по которому агент обращается к подключению. Уникально без учёта регистра. |
 | `kind`        | `mssql` \| `pg` \| `ora` \| `fb`          | да    | Тип СУБД. |
 | `description` | string                                   | нет   | Подсказка агенту; отдаётся в `list_connections`. |
-| `limits`      | object                                   | нет   | Переопределение лимитов для этого подключения. |
 
 Остальные поля — специфичны для `kind` и передаются в `new DbConnection(...)` как есть.
 
@@ -47,12 +46,6 @@ vv-db-mcp --config ./connections.json --secrets ./.secret
 
 **`fb`:** `host` (обяз.), `port` (3050), `database` (обяз.), `user`, `password` (обяз.),
 `charset` (`UTF8`|`WIN1251`), `numericMode` (`lossy`|`safe`|`string`), `connectTimeout`.
-
-### Лимиты
-
-`timeoutMs` (60000), `maxTimeoutMs` (3600000), `maxRows` (1000), `maxRowsCap` (10000),
-`maxCellChars` (65536), `maxBinaryBytes` (4096). Глобальный блок `limits`
-переопределяется поэлементно блоком `limits` внутри подключения.
 
 ### Подстановка секретов
 
@@ -110,10 +103,13 @@ DST_PASSWORD=...
 
 Инструменты чтения помечены `readOnlyHint: true`; `execute_sql`/`execute_transaction` —
 `destructiveHint: true`. Все инструменты, кроме `list_connections`, принимают `connection` (имя подключения).
-`timeoutMs` принимают `ping`, `version`, `execute_sql`, `execute_transaction` и
-`sample_rows` (у метаданных-инструментов время ожидания берётся из лимита
-подключения); `maxRows` — `execute_sql`/`execute_transaction`. `sample_rows.limit`
-дополнительно капается `maxRowsCap` подключения (как и прочие листинги).
+`timeoutMs` принимают `ping` и `version` (сколько ждать ответа).
+
+Серверных лимитов нет: `execute_sql`/`execute_transaction` не обрезают результат, не
+ограничивают число параметров/операторов и не накладывают таймаутов молчания — запрос
+выполняется до завершения. Ограничения по времени и правам переносятся на сторону СУБД
+(логин, под которым сервер подключается; `statement_timeout` и т.п.). Отмена — только
+по сигналу MCP-клиента (`AbortSignal`).
 
 ## Ошибки
 
