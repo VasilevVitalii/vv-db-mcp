@@ -35,7 +35,7 @@ describe.skipIf(!connectAvailable())('интеграционные: безопа
     }
   }, 15000)
 
-  it.skipIf(!hasKind('pg'))('пароли не попадают в текст ошибки и list_connections', async () => {
+  it.skipIf(!hasKind('pg'))('пароли не попадают в текст ошибки и listConnections', async () => {
     const passwords = h.passwords
     expect(passwords.length).toBeGreaterThan(0)
 
@@ -50,7 +50,7 @@ describe.skipIf(!connectAvailable())('интеграционные: безопа
     const text = formatErrorText(toToolError(thrown, passwords))
     for (const p of passwords) expect(text).not.toContain(p)
 
-    // list_connections (данные, которые отдаёт инструмент) не содержит паролей
+    // listConnections (данные, которые отдаёт инструмент) не содержит паролей
     const view = h.registry.list().map((e) => ({
       name: e.name, kind: e.kind, title: e.title, user: e.user, description: e.description,
     }))

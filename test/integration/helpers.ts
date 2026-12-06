@@ -4,8 +4,6 @@ import type { TDbKind } from 'vv-db-connection'
 import { loadConfig } from '../../src/config/load.js'
 import { ConnectionRegistry } from '../../src/connections/registry.js'
 import type { Entry } from '../../src/connections/registry.js'
-import { getCatalog } from '../../src/catalog/index.js'
-import type { CatalogAdapter } from '../../src/catalog/types.js'
 import { runSql } from '../../src/exec/run.js'
 
 export const CONNECT_PATH = join(process.cwd(), '.connect.json')
@@ -34,7 +32,6 @@ export const DEFAULT_SCHEMA: Record<TDbKind, string | null> = {
 export interface Harness {
   registry: ConnectionRegistry
   entries: Partial<Record<TDbKind, Entry>>
-  catalogs: Record<TDbKind, CatalogAdapter>
   /** Пароли из .connect.json — для проверки, что они нигде не протекают в ответах. */
   passwords: string[]
 }
@@ -79,12 +76,6 @@ export async function buildHarness(): Promise<Harness> {
   return {
     registry,
     entries,
-    catalogs: {
-      pg: getCatalog('pg'),
-      mssql: getCatalog('mssql'),
-      ora: getCatalog('ora'),
-      fb: getCatalog('fb'),
-    },
     passwords: collectPasswords(raw),
   }
 }

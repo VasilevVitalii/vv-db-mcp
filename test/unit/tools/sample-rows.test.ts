@@ -4,12 +4,19 @@ import type { ConnectionRegistry, Entry } from '../../../src/connections/registr
 import type { ToolCtx } from '../../../src/tools/define.js'
 import { sampleRowsTool } from '../../../src/tools/meta.js'
 
-// Фейковый каталог подменяет getCatalog: handler получает предсказуемые
-// listTables/listViews/describeTable/buildSampleSql без живой СУБД.
-const holders = vi.hoisted(() => ({ catalog: null as unknown }))
+// Подменяем buildSampleSql (детерминированный), чтобы перехватывать аргументы,
+// и db.meta.describeTable (реальный каталог живёт в vv-db-connection).
+const holders = vi.hoisted(() => ({
+  desc: null as unknown,
+  sampleOpts: null as { schema: string | null; table: string; columns: string[]; limit: number } | null,
+}))
 
-vi.mock('../../../src/catalog/index.js', () => ({
-  getCatalog: () => holders.catalog,
+vi.mock('../../../src/catalog/sample.js', () => ({
+  buildSampleSql: (_kind: string, o: { schema: string | null; table: string; columns: string[]; limit: number }) => {
+    holders.sampleOpts = o
+    const cols = o.columns.length > 0 ? o.columns.join(', ') : '*'
+    return `SELECT ${cols} FROM ${o.table} LIMIT ${o.limit}`
+  },
 }))
 
 function makeDb(rowCount: number, onSql?: (sql: string) => void): DbConnection {
@@ -19,6 +26,9 @@ function makeDb(rowCount: number, onSql?: (sql: string) => void): DbConnection {
       cb({ kind: 'schema', schema: [{ name: 'ID', kind: 'int' }] } as TDbStreamEvent)
       for (let i = 0; i < rowCount; i++) cb({ kind: 'row', row: { ID: i } } as TDbStreamEvent)
       cb({ kind: 'finish' } as TDbStreamEvent)
+    },
+    meta: {
+      describeTable: async () => ({ ok: true, result: holders.desc }),
     },
   } as unknown as DbConnection
 }
@@ -39,46 +49,35 @@ function makeCtx(entry: Entry): ToolCtx {
   return { registry, log: { error: () => {}, warn: () => {}, info: () => {}, debug: () => {} } }
 }
 
-let lastSampleOpts: { schema: string | null; table: string; columns: string[]; limit: number } | undefined
-
-function makeCatalog(columnNames: string[] = ['ID', 'NAME']): unknown {
+function makeDesc(columnNames: string[] = ['ID', 'NAME']): unknown {
   return {
-    listTables: async () => [{ schema: 'public', name: 'T', comment: null }],
-    listViews: async () => [],
-    describeTable: async () => ({
-      schema: 'public',
-      name: 'T',
-      objectType: 'table',
+    schema: 'public',
+    name: 'T',
+    objectType: 'table',
+    comment: null,
+    columns: columnNames.map((name, i) => ({
+      position: i + 1,
+      name,
+      dataType: 'int',
+      typeCategory: 'integer',
+      length: null,
+      precision: null,
+      scale: null,
+      nullable: false,
+      defaultValue: null,
+      isPrimaryKey: i === 0,
       comment: null,
-      columns: columnNames.map((name, i) => ({
-        position: i + 1,
-        name,
-        dataType: 'int',
-        typeCategory: 'integer',
-        length: null,
-        precision: null,
-        scale: null,
-        nullable: false,
-        defaultValue: null,
-        isPrimaryKey: i === 0,
-        comment: null,
-      })),
-      primaryKey: columnNames.slice(0, 1),
-    }),
-    buildSampleSql: (o: { schema: string | null; table: string; columns: string[]; limit: number }) => {
-      lastSampleOpts = o
-      const cols = o.columns.length > 0 ? o.columns.join(', ') : '*'
-      return `SELECT ${cols} FROM ${o.table} LIMIT ${o.limit}`
-    },
+    })),
+    primaryKey: columnNames.slice(0, 1),
   }
 }
 
 const signal = new AbortController().signal
 
-describe('sample_rows', () => {
+describe('listSampleRows', () => {
   beforeEach(() => {
-    lastSampleOpts = undefined
-    holders.catalog = makeCatalog()
+    holders.sampleOpts = null
+    holders.desc = makeDesc()
   })
 
   it('columns валидируются регистронезависимо; в SQL уходит каталожное имя', async () => {
@@ -88,7 +87,7 @@ describe('sample_rows', () => {
       makeCtx(entry),
       signal,
     )
-    expect(lastSampleOpts?.columns).toEqual(['ID'])
+    expect(holders.sampleOpts?.columns).toEqual(['ID'])
     expect(res.rows).toHaveLength(1)
   })
 
@@ -115,7 +114,7 @@ describe('sample_rows', () => {
       makeCtx(entry),
       signal,
     )
-    expect(lastSampleOpts?.limit).toBe(3)
+    expect(holders.sampleOpts?.limit).toBe(3)
     expect(res.truncated).toBe(true)
     expect(res.rowCount).toBe(2)
     expect(res.rows).toHaveLength(2)

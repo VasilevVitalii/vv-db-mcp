@@ -2,7 +2,7 @@ import { z } from 'zod'
 
 // --- общие фрагменты схем (раздел 4.3 ТЗ) ---
 
-export const connSchema = z.string().describe('Имя подключения из list_connections')
+export const connSchema = z.string().describe('Имя подключения из listConnections')
 export const schemaParamSchema = z
   .string()
   .describe('Имя схемы; опущено — все несистемные; у Firebird недопустимо')

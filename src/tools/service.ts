@@ -3,10 +3,10 @@ import { defineTool, getEntry, READ_ANNOTATIONS } from './define.js'
 import { connSchema } from './schemas.js'
 import { throwDbError } from '../errors/map.js'
 
-/** 6.1 `list_connections` — список подключений из конфига, БД не опрашивается. */
+/** 6.1 `listConnections` — список подключений из конфига, БД не опрашивается. */
 export const listConnectionsTool = defineTool({
-  name: 'list_connections',
-  title: 'list_connections',
+  name: 'listConnections',
+  title: 'listConnections',
   description:
     'Список подключений из конфигурации сервера. База данных не опрашивается, соединения не открываются. ' +
     'Возвращает имя, тип СУБД, заголовок и пользователя каждого подключения; пароли и прочие секреты не выдаются. ' +

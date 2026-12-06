@@ -30,7 +30,7 @@ vv-db-mcp --config ./connections.json --secrets ./.secret
 |---------------|------------------------------------------|-------|----------|
 | `name`        | string, `^[A-Za-z][A-Za-z0-9_-]{0,63}$`  | да    | Имя, по которому агент обращается к подключению. Уникально без учёта регистра. |
 | `kind`        | `mssql` \| `pg` \| `ora` \| `fb`          | да    | Тип СУБД. |
-| `description` | string                                   | нет   | Подсказка агенту; отдаётся в `list_connections`. |
+| `description` | string                                   | нет   | Подсказка агенту; отдаётся в `listConnections`. |
 
 Остальные поля — специфичны для `kind` и передаются в `new DbConnection(...)` как есть.
 
@@ -84,28 +84,28 @@ DST_PASSWORD=...
 
 | Инструмент | Описание |
 |------------|----------|
-| `list_connections` | Список подключений (имя, kind, заголовок, пользователь, описание). |
+| `listConnections` | Список подключений (имя, kind, заголовок, пользователь, описание). |
 | `ping` | Проверка доступности подключения. |
 | `version` | Версия СУБД подключения. |
-| `execute_sql` | Выполнение SQL (SELECT/DML/DDL) с параметрами `:name`. |
-| `execute_transaction` | Набор SQL-операторов в одной транзакции (commit/rollback). |
-| `list_schemas` | Схемы базы. |
-| `list_tables` / `list_views` | Таблицы / представления с необязательным фильтром по имени (материализованные — только PostgreSQL). |
-| `describe_table` | Колонки, типы, ПК, комментарии. |
-| `list_foreign_keys` | Внешние ключи. |
-| `list_indexes` | Индексы (включая уникальные и составные). |
-| `list_constraints` | Ограничения (PK/UNIQUE/CHECK). |
-| `list_routines` | Процедуры и функции. |
-| `list_triggers` | Триггеры. |
-| `list_sequences` | Последовательности/генераторы. |
-| `get_definition` | Текст определения объекта (view/function/procedure/trigger; DDL или body — зависит от СУБД). |
-| `sample_rows` | Первые N строк таблицы или представления. |
+| `execSql` | Выполнение SQL (SELECT/DML/DDL) с параметрами `:name`. |
+| `execSqlInTran` | Набор SQL-операторов в одной транзакции (commit/rollback). |
+| `listSchemas` | Схемы базы. |
+| `listTables` / `listViews` | Таблицы / представления с необязательным фильтром по имени (материализованные — только PostgreSQL). |
+| `describeTable` | Колонки, типы, ПК, комментарии. |
+| `listForeignKeys` | Внешние ключи. |
+| `listIndexes` | Индексы (включая уникальные и составные). |
+| `listConstraints` | Ограничения (PK/UNIQUE/CHECK). |
+| `listRoutines` | Процедуры и функции. |
+| `listTriggers` | Триггеры. |
+| `listSequences` | Последовательности/генераторы. |
+| `getDdl` | Текст определения объекта (view/function/procedure/trigger; DDL или body — зависит от СУБД). |
+| `listSampleRows` | Первые N строк таблицы или представления. |
 
-Инструменты чтения помечены `readOnlyHint: true`; `execute_sql`/`execute_transaction` —
-`destructiveHint: true`. Все инструменты, кроме `list_connections`, принимают `connection` (имя подключения).
+Инструменты чтения помечены `readOnlyHint: true`; `execSql`/`execSqlInTran` —
+`destructiveHint: true`. Все инструменты, кроме `listConnections`, принимают `connection` (имя подключения).
 `timeoutMs` принимают `ping` и `version` (сколько ждать ответа).
 
-Серверных лимитов нет: `execute_sql`/`execute_transaction` не обрезают результат, не
+Серверных лимитов нет: `execSql`/`execSqlInTran` не обрезают результат, не
 ограничивают число параметров/операторов и не накладывают таймаутов молчания — запрос
 выполняется до завершения. Ограничения по времени и правам переносятся на сторону СУБД
 (логин, под которым сервер подключается; `statement_timeout` и т.п.). Отмена — только
@@ -122,8 +122,8 @@ DST_PASSWORD=...
 
 ## Совместимость
 
-- **PostgreSQL ≥ 11** — `list_routines` опирается на `pg_proc.prokind`.
-- **Firebird ≥ 3** — `list_routines` опирается на `RDB$PACKAGE_NAME`.
+- **PostgreSQL ≥ 11** — `listRoutines` опирается на `pg_proc.prokind`.
+- **Firebird ≥ 3** — `listRoutines` опирается на `RDB$PACKAGE_NAME`.
 - **Oracle ≥ 12c** — `all_users.oracle_maintained` (для исключения системных схем) появился в 12c.
 - MSSQL — без дополнительных ограничений по версии.
 

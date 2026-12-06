@@ -1,6 +1,6 @@
 {
   "name": "vv-db-mcp",
-  "version": "2.1.1",
+  "version": "3.0.0",
   "main": "dist/index.js",
   "exports": {
     ".": "./dist/index.js"
@@ -49,7 +49,7 @@
     "node-firebird": "^2.19.1",
     "oracledb": "^26.0.0",
     "pg": "^8.23.1",
-    "vv-db-connection": "^2.0.0",
+    "vv-db-connection": "^2.8.5",
     "zod": "^4.6.7"
   },
   "allowScripts": {

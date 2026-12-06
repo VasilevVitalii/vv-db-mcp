@@ -44,9 +44,17 @@ describe('toDbParams', () => {
     expect(() => toDbParams([{ name: 'b', value: '   ', as: 'bigint' }])).toThrow(/непустую строку/)
   })
 
-  it('direction=out с as и без value не требует значения и не выставляет value', () => {
-    const [p] = toDbParams([{ name: 'd', direction: 'out', as: 'date' }])
-    expect(p).toEqual({ name: 'd', direction: 'out' })
+  it('direction=out с type и без value не выставляет value', () => {
+    const [p] = toDbParams([{ name: 'd', direction: 'out', type: 'varchar' }])
+    expect(p).toEqual({ name: 'd', direction: 'out', type: 'varchar' })
+  })
+
+  it('direction=out без type → invalid_argument', () => {
+    expect(() => toDbParams([{ name: 'd', direction: 'out' }])).toThrow(/требует type/)
+  })
+
+  it('direction=inout без type → invalid_argument', () => {
+    expect(() => toDbParams([{ name: 'd', direction: 'inout' }])).toThrow(/требует type/)
   })
 
   it('без as — value прозрачно', () => {

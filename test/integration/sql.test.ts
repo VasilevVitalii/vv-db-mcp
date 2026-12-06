@@ -14,7 +14,7 @@ import {
   type Harness,
 } from './helpers.js'
 
-describe.skipIf(!connectAvailable())('интеграционные: execute_sql / execute_transaction', () => {
+describe.skipIf(!connectAvailable())('интеграционные: execSql / execSqlInTran', () => {
   let h: Harness
 
   beforeAll(async () => {
@@ -65,7 +65,8 @@ describe.skipIf(!connectAvailable())('интеграционные: execute_sql 
         const t = `vvdbmcp_tmp_${kind}`
         await runSql(db(), `CREATE TABLE ${t} (x ${kind === 'ora' ? 'NUMBER(10)' : 'integer'})`, [], opts())
         // таблица видна в списке таблиц
-        const seen = await h.catalogs[kind].listTables(db(), {})
+        const r = await db().meta.listTables({})
+        const seen = r.ok ? r.result : []
         expect(seen.some((x) => x.name.toLowerCase() === t)).toBe(true)
         await runSql(db(), `DROP TABLE ${t}`, [], opts())
       })

@@ -6,18 +6,39 @@ import { ServerError } from '../errors/map.js'
  * Входные `Param` → `TDbParam[]` пакета (раздел 5 ТЗ).
  * `as` превращает JSON-значение в JS-значение до отправки; неверное значение
  * даёт `invalid_argument`, а не `internal` (SyntaxError/Invalid Date не уходят в драйвер).
+ *
+ * С vv-db-connection 2.8.4 `TDbParam` — discriminated union: `out` и `inout` требуют
+ * `type` (выходному буферу нужен тип). Требование проверяется здесь, чтобы клиент
+ * получал понятный `invalid_argument`, а не внутреннюю ошибку драйвера.
  */
 export function toDbParams(params: Param[]): TDbParam[] {
   return params.map((p) => {
-    const out: TDbParam = { name: p.name }
-    if (p.type !== undefined) out.type = p.type
-    if (p.direction !== undefined) out.direction = p.direction
-    if (p.direction !== 'out') {
-      if (p.as !== undefined) out.value = convertValue(p.as, p.value, p.name)
-      else if (p.value !== undefined) out.value = p.value
+    if (p.direction === 'out') {
+      if (p.type === undefined) {
+        throw new ServerError('invalid_argument', `параметр "${p.name}": direction="out" требует type`)
+      }
+      return { name: p.name, direction: 'out', type: p.type }
     }
-    return out
+    if (p.direction === 'inout') {
+      if (p.type === undefined) {
+        throw new ServerError('invalid_argument', `параметр "${p.name}": direction="inout" требует type`)
+      }
+      return { name: p.name, direction: 'inout', type: p.type, value: resolveValue(p) }
+    }
+    // Направление не задано или 'in' — входной параметр.
+    const value = resolveValue(p)
+    return {
+      name: p.name,
+      ...(p.direction === 'in' ? { direction: 'in' as const } : {}),
+      ...(p.type !== undefined ? { type: p.type } : {}),
+      ...(value !== undefined ? { value } : {}),
+    }
   })
+}
+
+function resolveValue(p: Param): unknown {
+  if (p.as !== undefined) return convertValue(p.as, p.value, p.name)
+  return p.value
 }
 
 function convertValue(as: 'date' | 'bigint' | 'binary_base64', value: unknown, name: string): unknown {

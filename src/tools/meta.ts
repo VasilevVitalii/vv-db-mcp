@@ -1,15 +1,15 @@
 import { z } from 'zod'
-import type { TDbKind } from 'vv-db-connection'
+import type { TDbKind, TResult, TDbError } from 'vv-db-connection'
 import { defineTool, getEntry, READ_ANNOTATIONS } from './define.js'
 import { connSchema, schemaParamSchema, filterParamSchema, limitSchema, warningsSchema, columnSchema } from './schemas.js'
-import { getCatalog } from '../catalog/index.js'
-import type { CatalogAdapter, TableRef } from '../catalog/types.js'
-import { resolveName, matchesFilter, sortByName, applyLimit } from '../catalog/common.js'
-import { ServerError } from '../errors/map.js'
+import { buildSampleSql } from '../catalog/sample.js'
+import { matchesFilter, applyLimit } from '../catalog/common.js'
+import { ServerError, throwDbError } from '../errors/map.js'
 import { runSql } from '../exec/run.js'
-import type { Entry } from '../connections/registry.js'
 
 // --- zod-схемы результатов каталога (раздел 6 ТЗ) ---
+// Контракт повторяет типы db.meta из vv-db-connection (additive-расширение):
+// поля, отсутствующие у конкретной СУБД, опциональны и в ответ не попадают.
 
 const tableRefSchema = z.object({
   schema: z.string().nullable(),
@@ -36,6 +36,7 @@ const columnInfoSchema = z.object({
   dataType: z.string(),
   typeCategory: typeCategorySchema,
   length: z.number().int().nullable(),
+  charUsed: z.enum(['B', 'C'] as const).optional(),
   precision: z.number().int().nullable(),
   scale: z.number().int().nullable(),
   nullable: z.boolean(),
@@ -56,18 +57,23 @@ const foreignKeySchema = z.object({
   referencedColumns: z.array(z.string()),
   onDelete: referentialActionSchema,
   onUpdate: referentialActionSchema,
+  onDeleteColumns: z.array(z.string()).nullable().optional(),
 })
 
 const indexColumnSchema = z.object({
   name: z.string().nullable(),
   descending: z.boolean(),
+  orderOrdinal: z.number().int().optional(),
 })
 
 const indexSchema = z.object({
   name: z.string(),
+  schema: z.string().nullable().optional(),
   unique: z.boolean(),
   primary: z.boolean(),
   columns: z.array(indexColumnSchema),
+  filtered: z.boolean().optional(),
+  filterDefinition: z.string().nullable().optional(),
 })
 
 const constraintSchema = z.object({
@@ -75,20 +81,24 @@ const constraintSchema = z.object({
   type: z.enum(['primary_key', 'unique', 'check'] as const),
   columns: z.array(z.string()),
   expression: z.string().nullable(),
+  schema: z.string().nullable().optional(),
 })
 
 const routineSchema = z.object({
   schema: z.string().nullable(),
   name: z.string(),
   kind: z.enum(['procedure', 'function'] as const),
+  argTypes: z.array(z.string()).nullable(),
 })
 
 const triggerSchema = z.object({
   schema: z.string().nullable(),
   name: z.string(),
   table: z.string(),
-  timing: z.enum(['before', 'after', 'instead_of'] as const),
-  events: z.array(z.enum(['insert', 'update', 'delete'] as const)),
+  tableSchema: z.string().nullable(),
+  column: z.string().nullable(),
+  timing: z.enum(['before', 'after', 'instead_of', 'compound'] as const),
+  events: z.array(z.enum(['insert', 'update', 'delete', 'truncate'] as const)),
   enabled: z.boolean(),
 })
 
@@ -115,39 +125,32 @@ function assertSchemaAllowed(kind: TDbKind, schema: string | undefined): void {
   }
 }
 
-/** Разрешение table по каталогу (раздел 4.2); includeViews включает представления. */
-async function resolveTableRef(
-  entry: Entry,
-  cat: CatalogAdapter,
-  table: string,
-  schema: string | undefined,
-  includeViews: boolean,
-  signal: AbortSignal,
-): Promise<{ schema: string | null; name: string }> {
-  const o = { signal, schema }
-  const tables = await cat.listTables(entry.db, o)
-  const refs = includeViews ? tables.concat(await cat.listViews(entry.db, o)) : tables
-  return resolveName(refs, table, schema)
+/**
+ * Выполняет метод db.meta и пробрасывает ошибку TResult как ToolError.
+ * db.meta возвращает ошибку выполнения каталога как `{ ok: false, error }`,
+ * консистентно с exec; здесь она превращается в throw с указанием подключения.
+ */
+async function callMeta<T>(p: Promise<TResult<T, TDbError>>, connection: string): Promise<T> {
+  const r = await p
+  if (!r.ok) throwDbError(r.error, { connection })
+  return r.result
 }
 
-/** nameContains-фильтр + сортировка по schema/name + limit/truncated. */
-function filterSortLimit<T extends { schema: string | null; name: string }>(
+/** nameContains-фильтр + limit/truncated. Сортировку выполняет db.meta. */
+function filterLimit<T extends { name: string }>(
   items: T[],
   nameContains: string | undefined,
   limit: number,
 ): { items: T[]; truncated: boolean } {
   const filtered = items.filter((i) => matchesFilter(i.name, nameContains))
-  sortByName(filtered)
   return applyLimit(filtered, limit)
 }
 
-const catalogOpts = (signal: AbortSignal) => ({ signal })
-
-// --- 6.6 list_schemas ---
+// --- 6.6 listSchemas ---
 
 export const listSchemasTool = defineTool({
-  name: 'list_schemas',
-  title: 'list_schemas',
+  name: 'listSchemas',
+  title: 'listSchemas',
   description:
     'Схемы подключения (несистемные): MSSQL schema, PostgreSQL schema, Oracle owner. ' +
     'Возвращаются все несистемные схемы. На Firebird схем нет: возвращается пустой список и warnings ["Firebird не имеет схем"].',
@@ -160,14 +163,13 @@ export const listSchemasTool = defineTool({
   annotations: READ_ANNOTATIONS,
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
-    const cat = getCatalog(entry.kind)
-    const schemas = await cat.listSchemas(entry.db, catalogOpts(signal))
+    const schemas = await callMeta(entry.db.meta.listSchemas({ signal }), entry.name)
     const warnings = entry.kind === 'fb' ? ['Firebird не имеет схем'] : undefined
     return { ok: true as const, schemas, ...(warnings !== undefined ? { warnings } : {}) }
   },
 })
 
-// --- 6.7 list_tables / list_views ---
+// --- 6.7 listTables / listViews ---
 
 const listRelationInput = z.strictObject({
   connection: connSchema,
@@ -176,12 +178,12 @@ const listRelationInput = z.strictObject({
   limit: limitSchema,
 })
 
-function listRelationTool(opts: { name: 'list_tables' | 'list_views'; field: 'tables' | 'views'; fn: 'listTables' | 'listViews' }) {
+function listRelationTool(opts: { name: 'listTables' | 'listViews'; field: 'tables' | 'views'; fn: 'listTables' | 'listViews' }) {
   return defineTool({
     name: opts.name,
     title: opts.name,
     description:
-      opts.name === 'list_tables'
+      opts.name === 'listTables'
         ? 'Базовые таблицы подключения (системные и материализованные объекты исключены). Сортировка по schema, затем name; nameContains — регистронезависимая подстрока.'
         : 'Представления подключения (системные исключены; в PostgreSQL также материализованные; материализованные представления Oracle не включены). Сортировка по schema, затем name; nameContains — регистронезависимая подстрока.',
     input: listRelationInput,
@@ -194,25 +196,21 @@ function listRelationTool(opts: { name: 'list_tables' | 'list_views'; field: 'ta
     handler: async (args, ctx, signal) => {
       const entry = getEntry(ctx, args.connection)
       assertSchemaAllowed(entry.kind, args.schema)
-      const cat = getCatalog(entry.kind)
-      const refs: TableRef[] = await cat[opts.fn](entry.db, {
-        ...catalogOpts(signal),
-        schema: args.schema,
-      })
-      const { items, truncated } = filterSortLimit(refs, args.nameContains, args.limit)
+      const refs = await callMeta(entry.db.meta[opts.fn]({ signal, schema: args.schema }), entry.name)
+      const { items, truncated } = filterLimit(refs, args.nameContains, args.limit)
       return { ok: true as const, truncated, [opts.field]: items }
     },
   })
 }
 
-export const listTablesTool = listRelationTool({ name: 'list_tables', field: 'tables', fn: 'listTables' })
-export const listViewsTool = listRelationTool({ name: 'list_views', field: 'views', fn: 'listViews' })
+export const listTablesTool = listRelationTool({ name: 'listTables', field: 'tables', fn: 'listTables' })
+export const listViewsTool = listRelationTool({ name: 'listViews', field: 'views', fn: 'listViews' })
 
-// --- 6.8 describe_table ---
+// --- 6.8 describeTable ---
 
 export const describeTableTool = defineTool({
-  name: 'describe_table',
-  title: 'describe_table',
+  name: 'describeTable',
+  title: 'describeTable',
   description:
     'Структура таблицы или представления: столбцы (позиция, тип, категория typeCategory, длина, точность, шкала, nullable, default, признак ПК, комментарий) и первичный ключ. ' +
     'typeCategory — единая классификация типов для переноса данных между СУБД (приложение B); массивы PostgreSQL классифицируются по типу элемента, а в dataType сохраняется суффикс [].',
@@ -234,22 +232,19 @@ export const describeTableTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     assertSchemaAllowed(entry.kind, args.schema)
-    const cat = getCatalog(entry.kind)
-    const resolved = await resolveTableRef(entry, cat, args.table, args.schema, true, signal)
-    const desc = await cat.describeTable(entry.db, {
-      ...catalogOpts(signal),
-      schema: resolved.schema,
-      table: resolved.name,
-    })
+    const desc = await callMeta(
+      entry.db.meta.describeTable({ signal, schema: args.schema ?? null, table: args.table }),
+      entry.name,
+    )
     return { ok: true as const, ...desc }
   },
 })
 
-// --- 6.9 list_foreign_keys ---
+// --- 6.9 listForeignKeys ---
 
 export const listForeignKeysTool = defineTool({
-  name: 'list_foreign_keys',
-  title: 'list_foreign_keys',
+  name: 'listForeignKeys',
+  title: 'listForeignKeys',
   description:
     'Внешние ключи (связи между таблицами). Если указан table — ключи, где эта таблица дочерняя или родительская; каждая запись содержит обе стороны. ' +
     'schema сужает по любой из сторон. Многостолбцовые ключи — массивы columns ↔ referencedColumns в одинаковом порядке.',
@@ -268,29 +263,20 @@ export const listForeignKeysTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     assertSchemaAllowed(entry.kind, args.schema)
-    const cat = getCatalog(entry.kind)
-    let table: string | undefined
-    let schema: string | undefined = args.schema
-    if (args.table !== undefined) {
-      const r = await resolveTableRef(entry, cat, args.table, args.schema, false, signal)
-      table = r.name
-      schema = r.schema ?? undefined
-    }
-    const fks = await cat.listForeignKeys(entry.db, {
-      ...catalogOpts(signal),
-      schema,
-      table,
-    })
-    const { items, truncated } = applyLimit(sortByName(fks), args.limit)
+    const fks = await callMeta(
+      entry.db.meta.listForeignKeys({ signal, schema: args.schema, table: args.table }),
+      entry.name,
+    )
+    const { items, truncated } = applyLimit(fks, args.limit)
     return { ok: true as const, truncated, foreignKeys: items }
   },
 })
 
-// --- 6.10 list_indexes ---
+// --- 6.10 listIndexes ---
 
 export const listIndexesTool = defineTool({
-  name: 'list_indexes',
-  title: 'list_indexes',
+  name: 'listIndexes',
+  title: 'listIndexes',
   description:
     'Индексы таблицы. Индексы, обслуживающие ограничения, включаются с признаками unique/primary. ' +
     'INCLUDE-столбцы (MSSQL, PostgreSQL) и частичные условия PostgreSQL в контракт не входят.',
@@ -309,24 +295,27 @@ export const listIndexesTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     assertSchemaAllowed(entry.kind, args.schema)
-    const cat = getCatalog(entry.kind)
-    const resolved = await resolveTableRef(entry, cat, args.table, args.schema, true, signal)
-    const indexes = await cat.listIndexes(entry.db, {
-      ...catalogOpts(signal),
-      schema: resolved.schema,
-      table: resolved.name,
-    })
-    return { ok: true as const, schema: resolved.schema, table: resolved.name, indexes }
+    // describeTable разрешает имя в фактическую пару (schema, name), которую возвращает
+    // вывод (как и раньше через resolveTableRef); db.meta не отдаёт её в listIndexes.
+    const desc = await callMeta(
+      entry.db.meta.describeTable({ signal, schema: args.schema ?? null, table: args.table }),
+      entry.name,
+    )
+    const indexes = await callMeta(
+      entry.db.meta.listIndexes({ signal, schema: desc.schema, table: desc.name }),
+      entry.name,
+    )
+    return { ok: true as const, schema: desc.schema, table: desc.name, indexes }
   },
 })
 
-// --- 6.11 list_constraints ---
+// --- 6.11 listConstraints ---
 
 export const listConstraintsTool = defineTool({
-  name: 'list_constraints',
-  title: 'list_constraints',
+  name: 'listConstraints',
+  title: 'listConstraints',
   description:
-    'Ограничения таблицы: первичный ключ, уникальные, проверочные (check). Внешние ключи — в list_foreign_keys; NOT NULL — в nullable у describe_table. ' +
+    'Ограничения таблицы: первичный ключ, уникальные, проверочные (check). Внешние ключи — в listForeignKeys; NOT NULL — в nullable у describeTable. ' +
     'Для check columns — пустой массив, текст условия — в expression.',
   input: z.strictObject({
     connection: connSchema,
@@ -344,23 +333,23 @@ export const listConstraintsTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     assertSchemaAllowed(entry.kind, args.schema)
-    const cat = getCatalog(entry.kind)
-    const resolved = await resolveTableRef(entry, cat, args.table, args.schema, true, signal)
-    const constraints = await cat.listConstraints(entry.db, {
-      ...catalogOpts(signal),
-      schema: resolved.schema,
-      table: resolved.name,
-      type: args.type,
-    })
-    return { ok: true as const, schema: resolved.schema, table: resolved.name, constraints }
+    const desc = await callMeta(
+      entry.db.meta.describeTable({ signal, schema: args.schema ?? null, table: args.table }),
+      entry.name,
+    )
+    const constraints = await callMeta(
+      entry.db.meta.listConstraints({ signal, schema: desc.schema, table: desc.name, type: args.type }),
+      entry.name,
+    )
+    return { ok: true as const, schema: desc.schema, table: desc.name, constraints }
   },
 })
 
-// --- 6.12 list_routines ---
+// --- 6.12 listRoutines ---
 
 export const listRoutinesTool = defineTool({
-  name: 'list_routines',
-  title: 'list_routines',
+  name: 'listRoutines',
+  title: 'listRoutines',
   description:
     'Хранимые процедуры и функции (автономные объекты; пакеты Oracle, UDF Firebird и CLR-объекты MSSQL не входят).',
   input: z.strictObject({
@@ -379,22 +368,20 @@ export const listRoutinesTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     assertSchemaAllowed(entry.kind, args.schema)
-    const cat = getCatalog(entry.kind)
-    const routines = await cat.listRoutines(entry.db, {
-      ...catalogOpts(signal),
-      schema: args.schema,
-      kind: args.kind,
-    })
-    const { items, truncated } = filterSortLimit(routines, args.nameContains, args.limit)
+    const routines = await callMeta(
+      entry.db.meta.listRoutines({ signal, schema: args.schema, kind: args.kind }),
+      entry.name,
+    )
+    const { items, truncated } = filterLimit(routines, args.nameContains, args.limit)
     return { ok: true as const, truncated, routines: items }
   },
 })
 
-// --- 6.13 list_triggers ---
+// --- 6.13 listTriggers ---
 
 export const listTriggersTool = defineTool({
-  name: 'list_triggers',
-  title: 'list_triggers',
+  name: 'listTriggers',
+  title: 'listTriggers',
   description:
     'Триггеры таблиц и представлений (в MSSQL — только таблиц; триггеры уровня базы Firebird и DDL-триггеры исключены). timing отражает реальность СУБД (в MSSQL нет before). Триггеры PostgreSQL только на TRUNCATE отдаются с events: [] — схема events не включает truncate.',
   input: z.strictObject({
@@ -412,31 +399,20 @@ export const listTriggersTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     assertSchemaAllowed(entry.kind, args.schema)
-    const cat = getCatalog(entry.kind)
-    let table: string | undefined
-    let schema: string | undefined = args.schema
-    if (args.table !== undefined) {
-      // includeViews=true: INSTEAD OF-триггеры на представлениях (Oracle/PG) тоже
-      // находятся по table, иначе resolveTableRef дал бы not_found.
-      const r = await resolveTableRef(entry, cat, args.table, args.schema, true, signal)
-      table = r.name
-      schema = r.schema ?? undefined
-    }
-    const triggers = await cat.listTriggers(entry.db, {
-      ...catalogOpts(signal),
-      schema,
-      table,
-    })
-    const { items, truncated } = applyLimit(sortByName(triggers), args.limit)
+    const triggers = await callMeta(
+      entry.db.meta.listTriggers({ signal, schema: args.schema, table: args.table }),
+      entry.name,
+    )
+    const { items, truncated } = applyLimit(triggers, args.limit)
     return { ok: true as const, truncated, triggers: items }
   },
 })
 
-// --- 6.14 list_sequences ---
+// --- 6.14 listSequences ---
 
 export const listSequencesTool = defineTool({
-  name: 'list_sequences',
-  title: 'list_sequences',
+  name: 'listSequences',
+  title: 'listSequences',
   description:
     'Последовательности (MSSQL SEQUENCE, PostgreSQL SEQUENCE, Oracle SEQUENCE, Firebird генераторы). Текущее значение и шаг не входят.',
   input: z.strictObject({
@@ -454,21 +430,20 @@ export const listSequencesTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     assertSchemaAllowed(entry.kind, args.schema)
-    const cat = getCatalog(entry.kind)
-    const sequences = await cat.listSequences(entry.db, {
-      ...catalogOpts(signal),
-      schema: args.schema,
-    })
-    const { items, truncated } = filterSortLimit(sequences, args.nameContains, args.limit)
+    const sequences = await callMeta(
+      entry.db.meta.listSequences({ signal, schema: args.schema }),
+      entry.name,
+    )
+    const { items, truncated } = filterLimit(sequences, args.nameContains, args.limit)
     return { ok: true as const, truncated, sequences: items }
   },
 })
 
-// --- 6.15 get_definition ---
+// --- 6.15 getDdl ---
 
 export const getDefinitionTool = defineTool({
-  name: 'get_definition',
-  title: 'get_definition',
+  name: 'getDdl',
+  title: 'getDdl',
   description:
     'Текст определения представления, процедуры, функции или триггера. Возвращает массив definitions, потому что имя не всегда уникально ' +
     '(перегрузки функций PostgreSQL и одноимённые триггеры разных таблиц). definitionKind: full — полный CREATE, body — только тело. ' +
@@ -488,31 +463,30 @@ export const getDefinitionTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     assertSchemaAllowed(entry.kind, args.schema)
-    const cat = getCatalog(entry.kind)
-    // Имя НЕ разрешается через resolveName: перегрузки функций и одноимённые
-    // триггеры разных таблиц — легитимный случай, адаптер вернёт все совпадения.
-    const defs = await cat.getDefinitions(entry.db, {
-      ...catalogOpts(signal),
-      schema: args.schema,
-      name: args.name,
-      objectType: args.objectType,
-      table: args.table,
-    })
-    if (defs.length === 0) {
-      const qual = args.schema !== undefined ? `${args.schema}.${args.name}` : args.name
-      throw new ServerError('not_found', `${args.objectType} "${qual}" не найден`)
-    }
+    // Имя НЕ разрешается до вызова: перегрузки функций и одноимённые триггеры разных
+    // таблиц — легитимный случай, db.meta.getDdl вернёт все совпадения. Несуществующий
+    // объект даёт пустой массив (не ошибку) — это и есть контракт db.meta.
+    const defs = await callMeta(
+      entry.db.meta.getDdl({
+        signal,
+        schema: args.schema,
+        name: args.name,
+        objectType: args.objectType,
+        table: args.table,
+      }),
+      entry.name,
+    )
     return { ok: true as const, definitions: defs }
   },
 })
 
-// --- 6.16 sample_rows ---
+// --- 6.16 listSampleRows ---
 
 const sampleLimitSchema = z.number().int().min(1).max(1000).default(10)
 
 export const sampleRowsTool = defineTool({
-  name: 'sample_rows',
-  title: 'sample_rows',
+  name: 'listSampleRows',
+  title: 'listSampleRows',
   description:
     'Первые N строк таблицы или представления. Сервер сам строит SELECT на диалекте СУБД (MSSQL TOP, PostgreSQL LIMIT, Oracle FETCH FIRST, Firebird FIRST); ' +
     'имена объектов и столбцов берутся из каталога и экранируются — пользовательский текст в SQL не подставляется. Порядок строк не определён (без ORDER BY).',
@@ -537,19 +511,17 @@ export const sampleRowsTool = defineTool({
   handler: async (args, ctx, signal) => {
     const entry = getEntry(ctx, args.connection)
     assertSchemaAllowed(entry.kind, args.schema)
-    const cat = getCatalog(entry.kind)
-    const resolved = await resolveTableRef(entry, cat, args.table, args.schema, true, signal)
+    // describeTable даёт фактическую пару (schema, name) и реальный список столбцов —
+    // имена для SQL берутся из каталога (как обещает описание), а не из ввода.
+    const desc = await callMeta(
+      entry.db.meta.describeTable({ signal, schema: args.schema ?? null, table: args.table }),
+      entry.name,
+    )
     const limit = args.limit
-    // Имена столбцов берутся из каталога (как обещает описание), а не из ввода:
-    // пользовательский список валидируется против реальных столбцов и экранируется
+    // Пользовательский список столбцов валидируется против реальных и экранируется
     // только для существующих — опечатка даёт понятную ошибку, а не молчаливый пустой набор.
     const columns: string[] = []
     if (args.columns !== undefined) {
-      const desc = await cat.describeTable(entry.db, {
-        ...catalogOpts(signal),
-        schema: resolved.schema,
-        table: resolved.name,
-      })
       // Валидация регистронезависима, но в SQL уходит каталожное имя (UPPERCASE у
       // Oracle/Firebird, реальный регистр у mixed-case PG), а не пользовательский
       // текст — иначе `columns:["id"]` на Oracle дал бы `"id"` и ORA-00904.
@@ -557,31 +529,23 @@ export const sampleRowsTool = defineTool({
       for (const col of args.columns) {
         const real = byLower.get(col.toLowerCase())
         if (real === undefined) {
-          throw new ServerError('invalid_argument', `столбец "${col}" не найден в "${resolved.name}"`)
+          throw new ServerError('invalid_argument', `столбец "${col}" не найден в "${desc.name}"`)
         }
         columns.push(real)
       }
     }
     const cap = limit
     // cap + 1: лишняя строка нужна только для вычисления truncated и отбрасывается из результата.
-    const sql = cat.buildSampleSql({
-      schema: resolved.schema,
-      table: resolved.name,
-      columns,
-      limit: cap + 1,
-    })
-    const res = await runSql(entry.db, sql, [], {
-      connection: entry.name,
-      signal,
-    })
+    const sql = buildSampleSql(entry.kind, { schema: desc.schema, table: desc.name, columns, limit: cap + 1 })
+    const res = await runSql(entry.db, sql, [], { connection: entry.name, signal })
     const set = res.resultSets[0]
     const rows = set?.rows ?? []
     const truncated = rows.length > cap
     const outRows = truncated ? rows.slice(0, cap) : rows
     return {
       ok: true as const,
-      schema: resolved.schema,
-      table: resolved.name,
+      schema: desc.schema,
+      table: desc.name,
       columns: set?.columns ?? [],
       rows: outRows,
       rowCount: outRows.length,
